@@ -33,6 +33,7 @@ import org.mitre.synthea.engine.Generator;
 import org.mitre.synthea.helpers.Config;
 import org.mitre.synthea.world.agents.PayerManager;
 import org.mitre.synthea.world.agents.Person;
+import org.mitre.synthea.world.concepts.healthinsurance.PlanRecord;
 import org.mitre.synthea.world.geography.Location;
 import org.w3c.dom.Document;
 import org.w3c.dom.NodeList;
@@ -175,6 +176,49 @@ public class CCDAExporterTest {
 
     assertFalse(toExport.coverage.getPlanHistory().stream()
         .anyMatch(planRecord -> planRecord.getStopTime() == Long.MAX_VALUE));
+  }
+
+  @Test
+  public void testEthnicGroupCodeUsesEthnicityAttribute() throws Exception {
+    PayerManager.clear();
+    PayerManager.loadPayers(new Location(Generator.DEFAULT_STATE, null));
+    TestHelper.loadTestProperties();
+    TestHelper.exportOff();
+    Config.set("exporter.ccda.export", "true");
+    XPathExpression ethnicGroupCode = XPathFactory.newInstance().newXPath().compile(
+        "/ClinicalDocument/recordTarget/patientRole/patient/ethnicGroupCode/@code");
+    Person[] people = TestHelper.getGeneratedPeople();
+
+    Person hispanic = people[0];
+    hispanic.attributes.put(Person.ETHNICITY, "hispanic");
+    Document doc = parse(CCDAExporter.export(hispanic, System.currentTimeMillis()));
+    assertEquals("2135-2", ethnicGroupCode.evaluate(doc));
+
+    Person nonHispanic = people[1];
+    nonHispanic.attributes.put(Person.ETHNICITY, "nonhispanic");
+    doc = parse(CCDAExporter.export(nonHispanic, System.currentTimeMillis()));
+    assertEquals("2186-5", ethnicGroupCode.evaluate(doc));
+  }
+
+  private static Document parse(String xml) throws Exception {
+    DocumentBuilder builder = DocumentBuilderFactory.newInstance().newDocumentBuilder();
+    return builder.parse(IOUtils.toInputStream(xml, "UTF-8"));
+  }
+  
+  public void testExportAfterTheLastPlanLeavesCoverageUnchanged() throws Exception {
+    PayerManager.clear();
+    PayerManager.loadPayers(new Location(Generator.DEFAULT_STATE, null));
+    TestHelper.loadTestProperties();
+    Person toExport = TestHelper.getGeneratedPeople()[0];
+    PlanRecord lastPlan = toExport.coverage.getLastPlanRecord();
+    long lastPlanStop = lastPlan.getStopTime();
+    int plans = toExport.coverage.getPlanHistory().size();
+
+    // A plan stops just before its stop time, so the person has none at that time
+    CCDAExporter.export(toExport, lastPlanStop);
+
+    assertEquals(plans, toExport.coverage.getPlanHistory().size());
+    assertEquals(lastPlanStop, lastPlan.getStopTime());
   }
 
   @Ignore("Manual test to debug failed CCDA exports.")

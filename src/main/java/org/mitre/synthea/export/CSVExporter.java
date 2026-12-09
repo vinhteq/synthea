@@ -39,6 +39,7 @@ import org.mitre.synthea.world.agents.PayerManager;
 import org.mitre.synthea.world.agents.Person;
 import org.mitre.synthea.world.agents.Provider;
 import org.mitre.synthea.world.concepts.Claim;
+import org.mitre.synthea.world.concepts.Costs;
 import org.mitre.synthea.world.concepts.HealthRecord;
 import org.mitre.synthea.world.concepts.HealthRecord.CarePlan;
 import org.mitre.synthea.world.concepts.HealthRecord.Code;
@@ -159,18 +160,20 @@ public class CSVExporter {
   }
 
   /**
-   * Export the payerTransitions.csv file. This method should be called once after all the
-   * Patient records have been exported using the export(Person,long) method.
+   * Write a person's plan history to payer_transitions.csv. Every plan that started before
+   * the given stop time is written, regardless of how long ago it ended, so that the member
+   * id referenced by every exported claim transaction resolves to a payer transition.
    *
+   * @param person The person whose plan history to write.
+   * @param stopTime Time the simulation ended; plans starting after this are not written.
    * @throws IOException if any IO errors occur.
    */
-  private void exportPayerTransitions(Person person, long cutOffTime, long stopTime)
-      throws IOException {
+  private void exportPayerTransitions(Person person, long stopTime) throws IOException {
     List<PlanRecord> sortedPlanRecords = person.coverage.getPlanHistory().stream()
         .sorted(Comparator.comparingLong(PlanRecord::getStartTime))
         .collect(Collectors.toList());
     for (PlanRecord planRecord : sortedPlanRecords) {
-      if ((planRecord.getStartTime() <= stopTime) && (planRecord.getStopTime() >= cutOffTime)) {
+      if (planRecord.getStartTime() <= stopTime) {
         exportPayerTransition(person, planRecord);
       }
     }
@@ -271,34 +274,10 @@ public class CSVExporter {
       cutOff = Calendar.getInstance();
       cutOff.set(cutOff.get(Calendar.YEAR) - yearsOfHistory, 0, 1);
     }
-    CSVExporter.getInstance().exportPayerTransitions(person, 0L, time);
+    CSVExporter.getInstance().exportPayerTransitions(person, time);
     CSVExporter.getInstance().exportPatientExpenses(person, cutOff.getTimeInMillis(), time);
-    Calendar now = Calendar.getInstance();
-    Calendar birthDay = Calendar.getInstance();
-    birthDay.setTimeInMillis((long) person.attributes.get(Person.BIRTHDATE));
-    String[] gbdMetrics = { QualityOfLifeModule.QALY, QualityOfLifeModule.DALY,
-        QualityOfLifeModule.QOLS };
-    String unit = null;
-    for (String score : gbdMetrics) {
-      if (score.equals(QualityOfLifeModule.QOLS)) {
-        unit = "{score}";
-      } else {
-        // years in UCUM is "a" for Latin "Annus"
-        unit = "a";
-      }
-      @SuppressWarnings("unchecked")
-      Map<Integer, Double> scores = (Map<Integer, Double>) person.attributes.get(score);
-      for (Integer year : scores.keySet()) {
-        birthDay.set(Calendar.YEAR, year);
-        if (birthDay.after(cutOff) && birthDay.before(now)) {
-          Observation obs = person.record.new Observation(
-              birthDay.getTimeInMillis(), score, scores.get(year));
-          obs.unit = unit;
-          Code code = new Code("GBD", score, score);
-          obs.codes.add(code);
-          exportObservation(personID, "", obs);
-        }
-      }
+    if (Config.getAsBoolean("exporter.csv.include_quality_of_life_observations", true)) {
+      exportQualityOfLifeObservations(personID, person, cutOff);
     }
 
     fileManager.flushWriter(CSVConstants.PATIENT_KEY);
@@ -571,6 +550,47 @@ public class CSVExporter {
 
     s.append(NEWLINE);
     fileManager.writeResourceLine(s.toString(), CSVConstants.ALLERGY_KEY);
+  }
+
+  /**
+   * Write the yearly quality of life metrics (QALY, DALY, and QOLS) computed for a patient to
+   * the observations file. These metrics are calculated after the fact from the patient's
+   * disease burden rather than recorded during care, so they are not linked to any encounter
+   * and their ENCOUNTER column is left empty.
+   *
+   * @param personID ID of the person
+   * @param person Person to export
+   * @param cutOff Calendar for the start of the exported history; earlier years are skipped
+   */
+  private void exportQualityOfLifeObservations(String personID, Person person,
+      Calendar cutOff) throws IOException {
+    Calendar now = Calendar.getInstance();
+    Calendar birthDay = Calendar.getInstance();
+    birthDay.setTimeInMillis((long) person.attributes.get(Person.BIRTHDATE));
+    String[] gbdMetrics = { QualityOfLifeModule.QALY, QualityOfLifeModule.DALY,
+        QualityOfLifeModule.QOLS };
+    String unit;
+    for (String score : gbdMetrics) {
+      if (score.equals(QualityOfLifeModule.QOLS)) {
+        unit = "{score}";
+      } else {
+        // years in UCUM is "a" for Latin "Annus"
+        unit = "a";
+      }
+      @SuppressWarnings("unchecked")
+      Map<Integer, Double> scores = (Map<Integer, Double>) person.attributes.get(score);
+      for (Integer year : scores.keySet()) {
+        birthDay.set(Calendar.YEAR, year);
+        if (birthDay.after(cutOff) && birthDay.before(now)) {
+          Observation obs = person.record.new Observation(
+              birthDay.getTimeInMillis(), score, scores.get(year));
+          obs.unit = unit;
+          Code code = new Code("GBD", score, score);
+          obs.codes.add(code);
+          exportObservation(personID, "", obs);
+        }
+      }
+    }
   }
 
   /**
@@ -1061,7 +1081,11 @@ public class CSVExporter {
     // START_YEAR
     s.append(iso8601Timestamp(planRecord.getStartTime())).append(',');
     // END_YEAR
-    s.append(iso8601Timestamp(planRecord.getStopTime())).append(',');
+    if (planRecord.getStopTime() != 0L) {
+      s.append(iso8601Timestamp(planRecord.getStopTime())).append(',');
+    } else {
+      s.append(',');
+    }
     // PAYER_ID
     s.append(planRecord.getPlan().getPayer().getResourceID()).append(',');
     // SECONDARY_PAYER_ID
@@ -1172,8 +1196,9 @@ public class CSVExporter {
       s.append(claim.getPayer().getResourceID()).append(',');
     }
     // SECONDARYPATIENTINSURANCEID (0 default if none)
-    if (encounter.claim.getSecondaryPayer() == null
-        || encounter.claim.getSecondaryPayer().isNoInsurance()) {
+    boolean hasSecondaryPayer = claim.getSecondaryPayer() != null
+        && !claim.getSecondaryPayer().isNoInsurance();
+    if (!hasSecondaryPayer) {
       s.append(",");
     } else {
       s.append(claim.getSecondaryPayer().getResourceID()).append(',');
@@ -1235,8 +1260,7 @@ public class CSVExporter {
       // STATUS1 for Payer1
       s.append("CLOSED,");
       // STATUS2 for Payer2
-      if (claim.getSecondaryPayer() != null
-          && claim.getSecondaryPayer().isNoInsurance()) {
+      if (hasSecondaryPayer) {
         s.append("CLOSED,");
       } else {
         s.append(',');
@@ -1246,8 +1270,7 @@ public class CSVExporter {
       // OUTSTANDING1
       s.append("0,");
       // OUTSTANDING2
-      if (claim.getSecondaryPayer() != null
-          && claim.getSecondaryPayer().isNoInsurance()) {
+      if (hasSecondaryPayer) {
         s.append("0,");
       } else {
         s.append(',');
@@ -1257,8 +1280,7 @@ public class CSVExporter {
       // LASTBILLEDDATE1
       s.append(iso8601Timestamp(encounter.stop)).append(',');
       // LASTBILLEDDATE2
-      if (claim.getSecondaryPayer() != null
-          && claim.getSecondaryPayer().isNoInsurance()) {
+      if (hasSecondaryPayer) {
         s.append(iso8601Timestamp(encounter.stop)).append(',');
       } else {
         s.append(',');
@@ -1271,8 +1293,7 @@ public class CSVExporter {
       // STATUS1 for Payer1
       s.append("BILLED,");
       // STATUS2 for Payer2
-      if (claim.getSecondaryPayer() != null
-          && claim.getSecondaryPayer().isNoInsurance()) {
+      if (hasSecondaryPayer) {
         s.append("BILLED,");
       } else {
         s.append(',');
@@ -1283,8 +1304,7 @@ public class CSVExporter {
       s.append(String.format(Locale.US, "%.2f", encounter.claim.getTotalCoveredCost()))
               .append(',');
       // OUTSTANDING2
-      if (claim.getSecondaryPayer() != null
-          && claim.getSecondaryPayer().isNoInsurance()) {
+      if (hasSecondaryPayer) {
         // TODO this is not correct
         s.append(String.format(Locale.US, "%.2f", encounter.claim.getTotalCoveredCost()))
                 .append(',');
@@ -1297,8 +1317,7 @@ public class CSVExporter {
       // LASTBILLEDDATE1
       s.append(iso8601Timestamp(encounter.start)).append(',');
       // LASTBILLEDDATE2
-      if (claim.getSecondaryPayer() != null
-          && claim.getSecondaryPayer().isNoInsurance()) {
+      if (hasSecondaryPayer) {
         s.append(iso8601Timestamp(encounter.start)).append(',');
       } else {
         s.append(',');
@@ -1314,8 +1333,7 @@ public class CSVExporter {
       s.append("1,");
     }
     // HEALTHCARECLAIMTYPEID2
-    if (claim.getSecondaryPayer() != null
-        && claim.getSecondaryPayer().isNoInsurance()) {
+    if (hasSecondaryPayer) {
       if (institutional) {
         s.append('2');
       } else {
@@ -1331,13 +1349,11 @@ public class CSVExporter {
     simulateClaimProcess(person, claim, claimId, encounter, encounterID, claim.mainEntry,
         diagnosisCodes, departmentId, true);
 
-    // Each Entry...
+    // Each line item that carries a charge (procedures, immunizations, reports, devices and
+    // supplies), so that the transactions of the claim add up to the claim total.
     for (int i = 0; i < claim.items.size(); i++) {
       Claim.ClaimEntry claimEntry = claim.items.get(i);
-      Entry entry = claimEntry.entry;
-      if ((entry instanceof HealthRecord.Procedure)
-          || (entry instanceof HealthRecord.Immunization)
-          || (entry instanceof HealthRecord.Medication)) {
+      if (Costs.hasCost(claimEntry.entry)) {
         simulateClaimProcess(person, claim, claimId, encounter, encounterID, claimEntry,
             diagnosisCodes, departmentId, false);
       }
@@ -1615,7 +1631,11 @@ public class CSVExporter {
       // FROMDATE
       s.append(iso8601Timestamp(start)).append(',');
       // TODATE
-      s.append(iso8601Timestamp(stop)).append(',');
+      if (stop != 0L) {
+        s.append(iso8601Timestamp(stop)).append(',');
+      } else {
+        s.append(',');
+      }
       // PLACEOFSERVICE
       s.append(organizationId).append(',');
       // PROCEDURECODE
